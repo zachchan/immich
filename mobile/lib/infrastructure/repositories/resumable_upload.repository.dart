@@ -171,6 +171,7 @@ class HttpResumableUploadTransport implements ResumableUploadTransport {
       'upload-length': fileSize.toString(),
       'upload-draft-interop-version': kResumableUploadInteropVersion.toString(),
       'upload-complete': isFinal ? '?1' : '?0',
+      'content-type': 'application/octet-stream',
       'content-length': firstChunk.length.toString(),
     });
     final streamed = http.StreamedRequest('POST', Uri.parse('$_endpoint/upload'))
