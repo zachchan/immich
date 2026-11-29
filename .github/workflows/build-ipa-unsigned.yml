@@ -1,0 +1,156 @@
+# Fork-only unsigned IPA build for TrollStore sideloading.
+#
+# Why this file exists (see fork-sync-workflow.md §7): the upstream
+# `.github/workflows/build-mobile.yml` cannot run in this fork — its pre-job
+# needs the upstream GitHub App secrets (PUSH_O_MATIC_*), the iOS job needs
+# App Store signing secrets, and the Android job needs the self-hosted
+# runner `mich`. This workflow builds an UNSIGNED ipa with
+# `flutter build ipa --no-codesign` on a GitHub-hosted macOS runner.
+#
+# - Trigger: workflow_dispatch only (manual, pick the ref to build).
+# - It does NOT touch build-mobile.yml, so upstream syncs stay conflict-free.
+# - No secrets are used at all — only GITHUB_TOKEN (default) and public info.
+# - The produced .ipa is uploaded as a build artifact only; it is never
+#   committed to git (see mobile/.gitignore: *.ipa).
+# - Archive naming (fork-sync-workflow.md §6):
+#     immich-<version>-<patch>-<build>-<YYYYMMDD>-<shortsha>.ipa
+#   version/build come from mobile/pubspec.yaml `version: x.y.z+N` of the
+#   checked-out ref; <patch> is the `patch` input (`stock` = unpatched
+#   baseline); <shortsha> is the 7-char hash of the checked-out commit.
+name: Build IPA (unsigned, fork)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch or tag to build (e.g. v3.4.2, fork/ci, bobo/release)'
+        required: true
+        default: 'v3.4.2'
+        type: string
+      patch:
+        description: 'Patch short name for the archive filename (stock = unpatched baseline)'
+        required: true
+        default: 'stock'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa:
+    name: Build unsigned IPA
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+
+      - name: Select newest installed Xcode
+        run: |
+          ls /Applications/ | grep -i '^Xcode.*\.app$' || true
+          XCODE_APP=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1)
+          echo "Using $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+          swift --version
+
+      - name: Setup mise
+        uses: jdx/mise-action@v2
+        with:
+          install: true
+          cache: true
+
+      - name: Trust mise configs
+        run: mise trust
+
+      - name: Restore Rust cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.rustup/update-hashes
+            ~/.cargo/bin
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: build-ipa-rust-${{ runner.os }}-${{ hashFiles('native/crates/native_core_ffi/rust-toolchain.toml', 'native/Cargo.lock') }}
+          restore-keys: |
+            build-ipa-rust-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: mise //mobile:install:ci
+
+      - name: Perform codegen
+        run: mise //mobile:codegen
+
+      - name: Resolve iOS Swift packages
+        working-directory: ./mobile
+        run: flutter build ios --config-only --no-codesign
+
+      - name: Build unsigned IPA
+        working-directory: ./mobile
+        run: flutter build ipa --no-codesign --release
+
+      - name: Rename IPA per fork archive naming (§6)
+        id: rename
+        run: |
+          set -euo pipefail
+          PUBSPEC_VERSION=$(grep -E '^version:' mobile/pubspec.yaml | sed 's/^version: *//')
+          VERSION="${PUBSPEC_VERSION%%+*}"
+          BUILD_NUMBER="${PUBSPEC_VERSION##*+}"
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          FULL_SHA=$(git rev-parse HEAD)
+          BUILD_DATE=$(date +%Y%m%d)
+          IPA_NAME="immich-${VERSION}-${{ inputs.patch }}-${BUILD_NUMBER}-${BUILD_DATE}-${SHORT_SHA}.ipa"
+          echo "pubspec version: $PUBSPEC_VERSION"
+          echo "ipa name: $IPA_NAME"
+          IPA_COUNT=$(ls mobile/build/ios/ipa/*.ipa | wc -l | tr -d ' ')
+          if [ "$IPA_COUNT" != "1" ]; then
+            echo "::error::expected exactly 1 .ipa under mobile/build/ios/ipa, found $IPA_COUNT"
+            ls -la mobile/build/ios/ipa/
+            exit 1
+          fi
+          mv mobile/build/ios/ipa/*.ipa "mobile/build/ios/ipa/$IPA_NAME"
+          ls -lh "mobile/build/ios/ipa/$IPA_NAME"
+          file "mobile/build/ios/ipa/$IPA_NAME"
+          echo "ipa_name=$IPA_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "full_sha=$FULL_SHA" >> "$GITHUB_OUTPUT"
+          echo "build_date=$BUILD_DATE" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$VERSION"
+            echo "patch=${{ inputs.patch }}"
+            echo "build_number=$BUILD_NUMBER"
+            echo "ref=${{ inputs.branch }}"
+            echo "commit=$FULL_SHA"
+            echo "build_date=$BUILD_DATE"
+            echo "ipa=$IPA_NAME"
+            echo "run=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } > mobile/build/ios/ipa/build-info.txt
+          cat mobile/build/ios/ipa/build-info.txt
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.rename.outputs.ipa_name }}
+          path: |
+            mobile/build/ios/ipa/${{ steps.rename.outputs.ipa_name }}
+            mobile/build/ios/ipa/build-info.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Save Rust cache
+        uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.rustup/update-hashes
+            ~/.cargo/bin
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: build-ipa-rust-${{ runner.os }}-${{ hashFiles('native/crates/native_core_ffi/rust-toolchain.toml', 'native/Cargo.lock') }}
