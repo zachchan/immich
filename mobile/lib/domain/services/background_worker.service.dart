@@ -293,8 +293,7 @@ class BackgroundWorkerBgService extends BackgroundWorkerFlutterApi {
       }
 
       if (CurrentPlatform.isIOS) {
-        await _ref?.read(backupProvider.notifier).startBackupWithURLSession(currentUser.id, remoteSync);
-        return false;
+        return await _ref?.read(backupProvider.notifier).startBackupWithURLSession(currentUser.id, remoteSync) ?? false;
       }
 
       final uploadService = _ref?.read(foregroundUploadServiceProvider);
