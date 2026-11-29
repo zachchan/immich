@@ -18,7 +18,12 @@
 #   derived from the branch; fork/ci builds as `stock`). This is also how
 #   the baseline run was kicked off.
 # - It does NOT touch build-mobile.yml, so upstream syncs stay conflict-free.
-# - No secrets are used at all — only GITHUB_TOKEN (default) and public info.
+# - `flutter build ipa --no-codesign` does NOT emit an .ipa in this Flutter
+#   version: it builds the .xcarchive and then prints "Codesigning disabled
+#   with --no-codesign, skipping IPA" (verified in run 46246414488). The
+#   workflow therefore packages the unsigned .ipa itself from the archive:
+#   copy Products/Applications/*.app into Payload/ and zip it with ditto.
+#   That is the standard unsigned-IPA layout TrollStore installs.
 # - The produced .ipa is uploaded as a build artifact only; it is never
 #   committed to git (see mobile/.gitignore: *.ipa).
 # - Archive naming (fork-sync-workflow.md §6):
@@ -120,6 +125,35 @@ jobs:
       - name: Build unsigned IPA
         working-directory: ./mobile
         run: flutter build ipa --no-codesign --release
+
+      - name: Package unsigned IPA from xcarchive
+        # flutter build ipa --no-codesign stops after the .xcarchive
+        # ("Codesigning disabled with --no-codesign, skipping IPA"), so
+        # export the .app ourselves: Payload/<App>.app zipped with ditto.
+        # The .app is unsigned, which is exactly what TrollStore installs.
+        run: |
+          set -euo pipefail
+          ARCHIVE_COUNT=$(ls -d mobile/build/ios/archive/*.xcarchive 2>/dev/null | wc -l | tr -d ' ')
+          if [ "$ARCHIVE_COUNT" != "1" ]; then
+            echo "::error::expected exactly 1 .xcarchive under mobile/build/ios/archive, found $ARCHIVE_COUNT"
+            ls -la mobile/build/ios/archive/ || true
+            exit 1
+          fi
+          ARCHIVE=$(ls -d mobile/build/ios/archive/*.xcarchive)
+          APP_COUNT=$(ls -d "$ARCHIVE"/Products/Applications/*.app 2>/dev/null | wc -l | tr -d ' ')
+          if [ "$APP_COUNT" != "1" ]; then
+            echo "::error::expected exactly 1 .app in $ARCHIVE/Products/Applications, found $APP_COUNT"
+            ls -la "$ARCHIVE/Products/Applications/" || true
+            exit 1
+          fi
+          APP=$(ls -d "$ARCHIVE"/Products/Applications/*.app)
+          echo "Packaging $APP (unsigned, for TrollStore)"
+          rm -rf /tmp/ipa-payload && mkdir -p /tmp/ipa-payload/Payload
+          ditto "$APP" "/tmp/ipa-payload/Payload/$(basename "$APP")"
+          mkdir -p mobile/build/ios/ipa
+          ditto -c -k --sequesterRsrc --keepParent /tmp/ipa-payload/Payload mobile/build/ios/ipa/unsigned.ipa
+          ls -lh mobile/build/ios/ipa/unsigned.ipa
+          unzip -l mobile/build/ios/ipa/unsigned.ipa | head -25
 
       - name: Rename IPA per fork archive naming (§6)
         id: rename
