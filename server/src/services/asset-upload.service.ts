@@ -240,10 +240,12 @@ export class AssetUploadService extends BaseService {
     const assets = this.assetJobRepository.streamForPartialAssetCleanupJob(createdBefore);
     for await (const asset of assets) {
       jobs.push({ name: JobName.PartialAssetCleanup, data: asset });
-      if (jobs.length >= JOBS_ASSET_PAGINATION_SIZE) {
-        await this.jobRepository.queueAll(jobs);
-        jobs = [];
+      if (jobs.length < JOBS_ASSET_PAGINATION_SIZE) {
+        continue;
       }
+
+      await this.jobRepository.queueAll(jobs);
+      jobs = [];
     }
     await this.jobRepository.queueAll(jobs);
   }
@@ -373,16 +375,21 @@ export class AssetUploadService extends BaseService {
     let receivedLength = 0;
     req.on('data', (data: Buffer) => {
       receivedLength += data.length;
-      if (!writeStream.write(data)) {
-        req.pause();
-        writeStream.once('drain', () => req.resume());
+      if (writeStream.write(data)) {
+        return;
       }
+
+      req.pause();
+      writeStream.once('drain', () => req.resume());
     });
 
     req.on('close', () => {
-      if (receivedLength < size) {
-        writeStream.emit('error', new Error('Request closed before all data received'));
+      if (receivedLength >= size) {
+        writeStream.end();
+        return;
       }
+
+      writeStream.emit('error', new Error('Request closed before all data received'));
       writeStream.end();
     });
   }
