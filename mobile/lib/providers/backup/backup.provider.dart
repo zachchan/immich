@@ -75,6 +75,10 @@ class BackupNotifier extends StateNotifier<BackupState> {
   final BackgroundUploadService _backgroundUploadService;
   final UploadSpeedManager _uploadSpeedManager;
   Completer<void>? _cancelToken;
+  Timer? _foregroundRecheckTimer;
+  String? _foregroundUserId;
+  bool _isForegroundBackupRunning = false;
+  bool _foregroundRecheckSuppressed = false;
 
   final _logger = Logger("BackupNotifier");
 
@@ -127,6 +131,7 @@ class BackupNotifier extends StateNotifier<BackupState> {
     if (_cancelToken != null) {
       stopForegroundBackup(reason: "restarting the backup");
     }
+    _foregroundRecheckSuppressed = false;
 
     state = state.copyWith(error: BackupError.none);
 
@@ -134,29 +139,77 @@ class BackupNotifier extends StateNotifier<BackupState> {
     final cancelToken = Completer<void>();
     _cancelToken = cancelToken;
 
-    // TODO: Once the tmp cleanup is fixed, revert this and handle it differently.
-    // Since we clean up tmp files whenever a foreground upload starts, we need to cancel ongoing background uploads.
     if (CurrentPlatform.isIOS) {
-      await _backgroundUploadService.cancel();
+      await _backgroundUploadService.reconcileBeforeForeground();
     }
 
     // Re-baseline the counters against the same DB read that feeds this run's candidate list,
     // otherwise a resume counts duplicate successes against the old baseline (#26215).
     await getBackupStatus(userId);
 
-    return _foregroundUploadService.uploadCandidates(
-      userId,
-      cancelToken,
-      callbacks: UploadCallbacks(
-        onProgress: _handleForegroundBackupProgress,
-        onSuccess: _handleForegroundBackupSuccess,
-        onError: _handleForegroundBackupError,
-        onICloudProgress: _handleICloudProgress,
-      ),
-    );
+    _isForegroundBackupRunning = true;
+    try {
+      await _foregroundUploadService.uploadCandidates(
+        userId,
+        cancelToken,
+        callbacks: UploadCallbacks(
+          onProgress: _handleForegroundBackupProgress,
+          onSuccess: _handleForegroundBackupSuccess,
+          onError: _handleForegroundBackupError,
+          onICloudProgress: _handleICloudProgress,
+        ),
+      );
+    } finally {
+      _isForegroundBackupRunning = false;
+    }
+    _startForegroundRecheck(userId);
+  }
+
+  void _startForegroundRecheck(String userId) {
+    _stopForegroundRecheck();
+    if (!mounted) {
+      return;
+    }
+    if (_foregroundRecheckSuppressed) {
+      return;
+    }
+    if (state.errorCount == 0 && state.remainderCount == 0) {
+      return;
+    }
+    _foregroundUserId = userId;
+    _foregroundRecheckTimer = Timer.periodic(const Duration(minutes: 5), (_) {
+      if (!mounted) {
+        return;
+      }
+      if (_isForegroundBackupRunning) {
+        return;
+      }
+      if (state.errorCount == 0 && state.remainderCount == 0) {
+        _stopForegroundRecheck();
+        return;
+      }
+      final userId = _foregroundUserId;
+      if (userId == null) {
+        return;
+      }
+      unawaited(startForegroundBackup(userId));
+    });
+  }
+
+  void _stopForegroundRecheck() {
+    _foregroundRecheckTimer?.cancel();
+    _foregroundRecheckTimer = null;
+  }
+
+  @override
+  void dispose() {
+    _stopForegroundRecheck();
+    super.dispose();
   }
 
   void stopForegroundBackup({required String reason}) {
+    _foregroundRecheckSuppressed = true;
+    _stopForegroundRecheck();
     if (_cancelToken != null) {
       _logger.info("Foreground backup cancelled: $reason");
     }
@@ -256,31 +309,38 @@ class BackupNotifier extends StateNotifier<BackupState> {
     _uploadSpeedManager.removeTask(localAssetId);
   }
 
-  Future<void> startBackupWithURLSession(String userId, Future<bool> remoteSync) async {
+  Future<bool> startBackupWithURLSession(String userId, Future<bool> remoteSync) async {
     if (!mounted) {
       _logger.warning("Skip handleBackupResume (pre-call): notifier disposed");
-      return;
+      return false;
     }
     _logger.info("Start background backup sequence");
     state = state.copyWith(error: BackupError.none);
+    await _backgroundUploadService.reconcileRetryJournal(userId);
+    if (!mounted) {
+      _logger.warning("Skip handleBackupResume (post-reconcile): notifier disposed");
+      return false;
+    }
     final tasks = await _backgroundUploadService.getActiveTasks(kBackupGroup);
     if (!mounted) {
       _logger.warning("Skip handleBackupResume (post-call): notifier disposed");
-      return;
+      return false;
     }
     _logger.info("Found ${tasks.length} pending tasks");
 
     if (tasks.isEmpty) {
       if (!await remoteSync) {
         _logger.warning("Remote sync did not complete successfully, skipping new upload");
-        return;
+        return _backgroundUploadService.hasPendingRetries();
       }
       _logger.info("No pending tasks, starting new upload");
-      return _backgroundUploadService.uploadBackupCandidates(userId);
+      await _backgroundUploadService.uploadBackupCandidates(userId);
+      return _backgroundUploadService.hasPendingRetries();
     }
 
     _logger.info("Resuming upload ${tasks.length} assets");
-    return _backgroundUploadService.resume();
+    await _backgroundUploadService.resume();
+    return _backgroundUploadService.hasPendingRetries();
   }
 }
 

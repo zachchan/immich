@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:background_downloader/background_downloader.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:immich_mobile/providers/backup/backup.provider.dart';
@@ -99,12 +101,12 @@ void main() {
       expect(notifier.state.backupCount, 84);
     });
 
-    test('on iOS uploads start only after the background queue is cancelled', () async {
+    test('on iOS foreground start reconciles the background queue instead of cancelling it', () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
       mockCounts(total: 1, remainder: 1);
-      final cancel = Completer<int>();
-      when(() => backgroundUploadService.cancel()).thenAnswer((_) => cancel.future);
+      final reconcile = Completer<void>();
+      when(() => backgroundUploadService.reconcileBeforeForeground()).thenAnswer((_) => reconcile.future);
       when(
         () => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')),
       ).thenAnswer((_) async {});
@@ -113,8 +115,10 @@ void main() {
       await pumpEventQueue();
       verifyNever(() => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')));
 
-      cancel.complete(0);
+      reconcile.complete();
       await backup;
+      verify(() => backgroundUploadService.reconcileBeforeForeground()).called(1);
+      verifyNever(() => backgroundUploadService.cancel());
       verify(
         () => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')),
       ).called(1);
@@ -126,6 +130,135 @@ void main() {
       notifier.dispose();
 
       onSuccess('asset-1', 'remote-1');
+    });
+  });
+
+  group('startBackupWithURLSession', () {
+    void mockSession({required bool hasPendingRetries}) {
+      when(() => backgroundUploadService.reconcileRetryJournal(any())).thenAnswer((_) async {});
+      when(() => backgroundUploadService.getActiveTasks(any())).thenAnswer((_) async => []);
+      when(() => backgroundUploadService.uploadBackupCandidates(any())).thenAnswer((_) async {});
+      when(() => backgroundUploadService.resume()).thenAnswer((_) async {});
+      when(() => backgroundUploadService.hasPendingRetries()).thenAnswer((_) async => hasPendingRetries);
+    }
+
+    test('returns true when retries are pending after a new batch', () async {
+      mockSession(hasPendingRetries: true);
+      final needsRetry = await notifier.startBackupWithURLSession('user-1', Future.value(true));
+      expect(needsRetry, isTrue);
+      verify(() => backgroundUploadService.reconcileRetryJournal('user-1')).called(1);
+      verify(() => backgroundUploadService.uploadBackupCandidates('user-1')).called(1);
+    });
+
+    test('returns false when nothing is pending', () async {
+      mockSession(hasPendingRetries: false);
+      final needsRetry = await notifier.startBackupWithURLSession('user-1', Future.value(true));
+      expect(needsRetry, isFalse);
+    });
+
+    test('returns pending retries when the remote sync fails', () async {
+      mockSession(hasPendingRetries: true);
+      final needsRetry = await notifier.startBackupWithURLSession('user-1', Future.value(false));
+      expect(needsRetry, isTrue);
+      verifyNever(() => backgroundUploadService.uploadBackupCandidates(any()));
+    });
+
+    test('returns pending retries when resuming active tasks', () async {
+      when(() => backgroundUploadService.reconcileRetryJournal(any())).thenAnswer((_) async {});
+      when(
+        () => backgroundUploadService.getActiveTasks(any()),
+      ).thenAnswer((_) async => [UploadTask(url: 'https://example.com', filename: 'photo.jpg')]);
+      when(() => backgroundUploadService.resume()).thenAnswer((_) async {});
+      when(() => backgroundUploadService.hasPendingRetries()).thenAnswer((_) async => true);
+
+      final needsRetry = await notifier.startBackupWithURLSession('user-1', Future.value(true));
+
+      expect(needsRetry, isTrue);
+      verify(() => backgroundUploadService.resume()).called(1);
+      verifyNever(() => backgroundUploadService.uploadBackupCandidates(any()));
+    });
+  });
+
+  group('foreground recheck timer', () {
+    void mockRun() {
+      when(
+        () => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')),
+      ).thenAnswer((_) async {});
+    }
+
+    test('restarts the backup after five minutes when items remain', () {
+      fakeAsync((async) {
+        mockCounts(total: 5, remainder: 5);
+        mockRun();
+        unawaited(notifier.startForegroundBackup('user-1'));
+        async.flushMicrotasks();
+        verify(
+          () => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')),
+        ).called(1);
+
+        async.elapse(const Duration(minutes: 5));
+        async.flushMicrotasks();
+        verify(
+          () => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')),
+        ).called(1);
+        notifier.stopForegroundBackup(reason: 'test end');
+      });
+    });
+
+    test('does not restart when everything is backed up', () {
+      fakeAsync((async) {
+        mockCounts(total: 5, remainder: 0);
+        mockRun();
+        unawaited(notifier.startForegroundBackup('user-1'));
+        async.flushMicrotasks();
+        verify(
+          () => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')),
+        ).called(1);
+
+        async.elapse(const Duration(minutes: 10));
+        async.flushMicrotasks();
+        verifyNever(() => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')));
+        notifier.stopForegroundBackup(reason: 'test end');
+      });
+    });
+
+    test('stopping the backup cancels the recheck timer', () {
+      fakeAsync((async) {
+        mockCounts(total: 5, remainder: 5);
+        mockRun();
+        unawaited(notifier.startForegroundBackup('user-1'));
+        async.flushMicrotasks();
+        verify(
+          () => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')),
+        ).called(1);
+
+        notifier.stopForegroundBackup(reason: 'test');
+        async.elapse(const Duration(minutes: 10));
+        async.flushMicrotasks();
+        verifyNever(() => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')));
+      });
+    });
+
+    test('does not restart after the backup was stopped mid-run', () {
+      fakeAsync((async) {
+        mockCounts(total: 5, remainder: 5);
+        final upload = Completer<void>();
+        when(
+          () => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')),
+        ).thenAnswer((_) => upload.future);
+        unawaited(notifier.startForegroundBackup('user-1'));
+        async.flushMicrotasks();
+        verify(
+          () => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')),
+        ).called(1);
+
+        notifier.stopForegroundBackup(reason: 'test');
+        upload.complete();
+        async.flushMicrotasks();
+        async.elapse(const Duration(minutes: 10));
+        async.flushMicrotasks();
+        verifyNever(() => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')));
+      });
     });
   });
 }

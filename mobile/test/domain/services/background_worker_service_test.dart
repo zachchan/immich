@@ -41,6 +41,7 @@ void main() {
   setUpAll(() async {
     TestWidgetsFlutterBinding.ensureInitialized();
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    registerFallbackValue(Future.value(false));
 
     db = Drift(drift.DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
     await SettingsRepository.ensureInitialized(db);
@@ -66,6 +67,8 @@ void main() {
     when(() => mockBackgroundUploadService.getActiveTasks(kBackupGroup)).thenAnswer((_) async => []);
     when(() => mockBackgroundUploadService.uploadBackupCandidates(any())).thenAnswer((_) async {});
     when(() => mockBackgroundUploadService.resume()).thenAnswer((_) async {});
+    when(() => mockBackgroundUploadService.reconcileRetryJournal(any())).thenAnswer((_) async {});
+    when(() => mockBackgroundUploadService.hasPendingRetries()).thenAnswer((_) async => false);
 
     sut = BackgroundWorkerBgService(
       dataController: MockDataController(),
@@ -131,6 +134,20 @@ void main() {
 
       remoteSync.complete(true);
       await upload;
+    });
+
+    test('awaits the background backup session before finishing the iOS upload', () async {
+      final remoteSync = Completer<bool>();
+      when(() => mockRemoteSyncService.sync()).thenAnswer((_) => remoteSync.future);
+      when(() => mockBackgroundUploadService.getActiveTasks(kBackupGroup)).thenAnswer((_) async => []);
+
+      final upload = sut.onIosUpload(true, 20);
+      await pumpEventQueue();
+      verifyNever(() => mockBackgroundUploadService.uploadBackupCandidates(any()));
+
+      remoteSync.complete(true);
+      await upload;
+      verify(() => mockBackgroundUploadService.uploadBackupCandidates(UserStub.admin.id)).called(1);
     });
   });
 }

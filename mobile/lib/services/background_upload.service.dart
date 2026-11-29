@@ -106,6 +106,13 @@ class BackgroundUploadService {
   final AssetService _assetService;
   final Logger _logger = Logger('BackgroundUploadService');
 
+  static const int _maxRetryAttempts = 5;
+  static const List<int> _retryBackoffMinutes = [1, 2, 5, 15, 30];
+
+  Timer? _retryTimer;
+  String? _lastUserId;
+  bool _isDisposed = false;
+
   final StreamController<TaskStatusUpdate> _taskStatusController = StreamController<TaskStatusUpdate>.broadcast();
   final StreamController<TaskProgressUpdate> _taskProgressController = StreamController<TaskProgressUpdate>.broadcast();
 
@@ -130,6 +137,9 @@ class BackgroundUploadService {
   }
 
   void dispose() {
+    _isDisposed = true;
+    _retryTimer?.cancel();
+    _retryTimer = null;
     unawaited(_taskStatusController.close());
     unawaited(_taskProgressController.close());
   }
@@ -149,6 +159,7 @@ class BackgroundUploadService {
   /// Finds backup candidates, builds upload tasks, and enqueues them
   /// for background processing.
   Future<void> uploadBackupCandidates(String userId) async {
+    _lastUserId = userId;
     await _storageRepository.clearCache();
     shouldAbortQueuingTasks = false;
 
@@ -198,9 +209,182 @@ class BackgroundUploadService {
     return _uploadRepository.start();
   }
 
+  Future<Map<String, Map<String, dynamic>>> _readRetryJournal() async {
+    final raw = Store.tryGet(StoreKey.backgroundUploadRetryJournal);
+    if (raw == null || raw.isEmpty) {
+      return {};
+    }
+    final decoded = jsonDecode(raw) as Map<String, dynamic>;
+    return decoded.map((key, value) => MapEntry(key, Map<String, dynamic>.from(value as Map)));
+  }
+
+  Future<void> _writeRetryJournal(Map<String, Map<String, dynamic>> journal) async {
+    await Store.put(StoreKey.backgroundUploadRetryJournal, jsonEncode(journal));
+  }
+
+  Future<void> _removeRetryEntry(String taskId) async {
+    final journal = await _readRetryJournal();
+    if (journal.remove(taskId) != null) {
+      await _writeRetryJournal(journal);
+    }
+  }
+
+  Future<bool> hasPendingRetries() async {
+    final journal = await _readRetryJournal();
+    return journal.values.any((entry) => (entry['attempts'] as int? ?? 0) < _maxRetryAttempts);
+  }
+
+  bool _isRetryableException(TaskException? exception) {
+    if (exception == null) {
+      return false;
+    }
+    if (exception is TaskConnectionException) {
+      return true;
+    }
+    if (exception is TaskHttpException) {
+      final code = exception.httpResponseCode;
+      return code == 429 || code == 408 || code >= 500;
+    }
+    if (exception is TaskFileSystemException) {
+      return false;
+    }
+    final description = exception.description;
+    final isNsurlConnectionError =
+        description.contains('NSURLErrorDomain') &&
+        (description.contains('-1004') || description.contains('-1005') || description.contains('-1009'));
+    return isNsurlConnectionError || description.contains('SocketException') || description.contains('ClientException');
+  }
+
+  Future<void> _handleFailedTask(TaskStatusUpdate update) async {
+    final taskId = update.task.taskId;
+    if (!_isRetryableException(update.exception)) {
+      await _removeRetryEntry(taskId);
+      return;
+    }
+    final journal = await _readRetryJournal();
+    final attempts = journal[taskId]?['attempts'] as int? ?? 0;
+    if (attempts >= _maxRetryAttempts) {
+      _logger.warning("Dropping upload task $taskId after $_maxRetryAttempts attempts: ${update.exception}");
+      journal.remove(taskId);
+      await _writeRetryJournal(journal);
+      return;
+    }
+    final nextAttempts = attempts + 1;
+    final backoffMinutes = _retryBackoffMinutes[(nextAttempts - 1).clamp(0, _retryBackoffMinutes.length - 1)];
+    journal[taskId] = {
+      'attempts': nextAttempts,
+      'nextRetryAt': DateTime.now().add(Duration(minutes: backoffMinutes)).toIso8601String(),
+    };
+    await _writeRetryJournal(journal);
+    _logger.info("Upload task $taskId failed, retry $nextAttempts/$_maxRetryAttempts in $backoffMinutes minutes");
+    _scheduleRetryTimer();
+  }
+
+  void _scheduleRetryTimer() {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    unawaited(_scheduleRetryTimerAsync());
+  }
+
+  Future<void> _scheduleRetryTimerAsync() async {
+    final journal = await _readRetryJournal();
+    DateTime? earliest;
+    for (final entry in journal.values) {
+      final nextRetryAt = DateTime.tryParse(entry['nextRetryAt'] as String? ?? '');
+      if (nextRetryAt == null) {
+        continue;
+      }
+      if (earliest == null || nextRetryAt.isBefore(earliest)) {
+        earliest = nextRetryAt;
+      }
+    }
+    if (earliest == null) {
+      return;
+    }
+    if (_isDisposed) {
+      return;
+    }
+    final delay = earliest.difference(DateTime.now());
+    _retryTimer = Timer(delay.isNegative ? Duration.zero : delay, () {
+      final userId = _lastUserId;
+      if (userId != null) {
+        unawaited(reconcileRetryJournal(userId));
+      }
+    });
+  }
+
+  Future<void> reconcileRetryJournal(String userId) async {
+    _lastUserId = userId;
+    final journal = await _readRetryJournal();
+    if (journal.isEmpty) {
+      return;
+    }
+    final now = DateTime.now();
+    final candidates = await _backupRepository.getCandidates(userId);
+    final byId = {for (final asset in candidates) asset.id: asset};
+    var changed = false;
+    final tasks = <UploadTask>[];
+    for (final entry in journal.entries.toList()) {
+      final nextRetryAt = DateTime.tryParse(entry.value['nextRetryAt'] as String? ?? '');
+      if (nextRetryAt == null || nextRetryAt.isAfter(now)) {
+        continue;
+      }
+      final asset = byId[entry.key];
+      if (asset == null) {
+        final localAsset = await _localAssetRepository.getById(entry.key);
+        if (localAsset == null) {
+          final attempts = entry.value['attempts'] as int? ?? 0;
+          final backoffMinutes = _retryBackoffMinutes[attempts.clamp(0, _retryBackoffMinutes.length - 1)];
+          entry.value['nextRetryAt'] = now.add(Duration(minutes: backoffMinutes)).toIso8601String();
+          changed = true;
+        } else {
+          journal.remove(entry.key);
+          changed = true;
+        }
+        continue;
+      }
+      final task = await getUploadTask(asset);
+      if (task == null) {
+        final attempts = entry.value['attempts'] as int? ?? 0;
+        final backoffMinutes = _retryBackoffMinutes[attempts.clamp(0, _retryBackoffMinutes.length - 1)];
+        entry.value['nextRetryAt'] = now.add(Duration(minutes: backoffMinutes)).toIso8601String();
+        changed = true;
+        continue;
+      }
+      tasks.add(task);
+    }
+    if (tasks.isNotEmpty) {
+      await enqueueTasks(tasks);
+    }
+    if (changed) {
+      await _writeRetryJournal(journal);
+    }
+    _scheduleRetryTimer();
+  }
+
+  // TODO: Once the tmp cleanup is fixed, revert this and handle it differently.
+  // Since we clean up tmp files whenever a foreground upload starts, we need to cancel ongoing background uploads.
+  Future<void> reconcileBeforeForeground() async {
+    final activeTasks = [...await getActiveTasks(kBackupGroup), ...await getActiveTasks(kBackupLivePhotoGroup)];
+    await _uploadRepository.reset(kBackupGroup);
+    await _uploadRepository.reset(kBackupLivePhotoGroup);
+    if (activeTasks.isEmpty) {
+      return;
+    }
+    final journal = await _readRetryJournal();
+    final now = DateTime.now().toIso8601String();
+    for (final task in activeTasks) {
+      final taskId = task.taskId;
+      journal[taskId] = {'attempts': journal[taskId]?['attempts'] as int? ?? 0, 'nextRetryAt': now};
+    }
+    await _writeRetryJournal(journal);
+  }
+
   Future<void> _handleTaskStatusUpdate(TaskStatusUpdate update) async {
     switch (update.status) {
       case TaskStatus.complete:
+        final taskId = update.task.taskId;
+        unawaited(_removeRetryEntry(taskId));
         unawaited(_handleLivePhoto(update));
         unawaited(_stackEditedAsset(update));
 
@@ -212,7 +396,8 @@ class BackgroundUploadService {
             _logger.severe('Error deleting file path for iOS: $e');
           }
         }
-
+      case TaskStatus.failed:
+        unawaited(_handleFailedTask(update));
       default:
         break;
     }

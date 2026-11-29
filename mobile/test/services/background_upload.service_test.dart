@@ -462,6 +462,152 @@ void main() {
     });
   });
 
+  group('failed upload retry', () {
+    late void Function(TaskStatusUpdate) onStatus;
+
+    Future<Map<String, dynamic>> readJournal() async {
+      final raw = Store.tryGet(StoreKey.backgroundUploadRetryJournal);
+      if (raw == null || raw.isEmpty) {
+        return {};
+      }
+      return jsonDecode(raw) as Map<String, dynamic>;
+    }
+
+    Future<void> seedJournal(String taskId, {required int attempts, required DateTime nextRetryAt}) async {
+      await Store.put(
+        StoreKey.backgroundUploadRetryJournal,
+        jsonEncode({
+          taskId: {'attempts': attempts, 'nextRetryAt': nextRetryAt.toIso8601String()},
+        }),
+      );
+    }
+
+    void mockTaskBuild(LocalAsset asset) {
+      final mockEntity = MockAssetEntity();
+      final mockFile = File('/path/to/file.jpg');
+      when(() => mockEntity.isLivePhoto).thenReturn(false);
+      when(() => mockStorageRepository.getAssetEntityForAsset(asset)).thenAnswer((_) async => mockEntity);
+      when(() => mockStorageRepository.getFileForAsset(asset.id)).thenAnswer((_) async => mockFile);
+      when(() => mockAssetMediaRepository.getOriginalFilename(asset.id)).thenAnswer((_) async => 'photo.jpg');
+    }
+
+    setUp(() async {
+      await Store.delete(StoreKey.backgroundUploadRetryJournal);
+      onStatus = verify(() => mockUploadRepository.onUploadStatus = captureAny()).captured.first;
+    });
+
+    tearDown(() async {
+      await Store.delete(StoreKey.backgroundUploadRetryJournal);
+    });
+
+    test('records a connection failure in the journal with a one minute backoff', () async {
+      final task = UploadTask(url: 'https://example.com', filename: 'photo.jpg', taskId: 'image1');
+      onStatus(TaskStatusUpdate(task, TaskStatus.failed, TaskConnectionException('Connection failed'), null));
+      await pumpEventQueue();
+      await Future.delayed(const Duration(milliseconds: 50));
+
+      final journal = await readJournal();
+      expect(journal['image1'], isNotNull);
+      expect(journal['image1']['attempts'], 1);
+      final nextRetryAt = DateTime.parse(journal['image1']['nextRetryAt'] as String);
+      expect(nextRetryAt.isAfter(DateTime.now()), isTrue);
+      expect(nextRetryAt.difference(DateTime.now()).inMinutes, lessThanOrEqualTo(1));
+    });
+
+    test('retries a 503 failure but not a 403 failure', () async {
+      final task = UploadTask(url: 'https://example.com', filename: 'photo.jpg', taskId: 'image1');
+      onStatus(TaskStatusUpdate(task, TaskStatus.failed, TaskHttpException('Server error', 503), null));
+      await pumpEventQueue();
+      await Future.delayed(const Duration(milliseconds: 50));
+      expect((await readJournal())['image1']?['attempts'], 1);
+
+      await Store.delete(StoreKey.backgroundUploadRetryJournal);
+      onStatus(TaskStatusUpdate(task, TaskStatus.failed, TaskHttpException('Forbidden', 403), null));
+      await pumpEventQueue();
+      await Future.delayed(const Duration(milliseconds: 50));
+      expect(await readJournal(), isEmpty);
+    });
+
+    test('does not retry when the exception is null', () async {
+      final task = UploadTask(url: 'https://example.com', filename: 'photo.jpg', taskId: 'image1');
+      onStatus(TaskStatusUpdate(task, TaskStatus.failed, null, null));
+      await pumpEventQueue();
+      await Future.delayed(const Duration(milliseconds: 50));
+      expect(await readJournal(), isEmpty);
+    });
+
+    test('does not retry a file system failure', () async {
+      final task = UploadTask(url: 'https://example.com', filename: 'photo.jpg', taskId: 'image1');
+      onStatus(TaskStatusUpdate(task, TaskStatus.failed, TaskFileSystemException('No such file'), null));
+      await pumpEventQueue();
+      await Future.delayed(const Duration(milliseconds: 50));
+      expect(await readJournal(), isEmpty);
+    });
+
+    test('drops the task after five attempts', () async {
+      await seedJournal('image1', attempts: 5, nextRetryAt: DateTime.now().subtract(const Duration(minutes: 1)));
+      final task = UploadTask(url: 'https://example.com', filename: 'photo.jpg', taskId: 'image1');
+      onStatus(TaskStatusUpdate(task, TaskStatus.failed, TaskConnectionException('Connection failed'), null));
+      await pumpEventQueue();
+      await Future.delayed(const Duration(milliseconds: 50));
+      expect(await readJournal(), isEmpty);
+    });
+
+    test('clears the journal entry on success', () async {
+      await seedJournal('image1', attempts: 2, nextRetryAt: DateTime.now().add(const Duration(minutes: 5)));
+      final asset = LocalAssetStub.image1;
+      mockTaskBuild(asset);
+      final task = await sut.getUploadTask(asset);
+      onStatus(TaskStatusUpdate(task!, TaskStatus.complete, null, '{"id": "remote"}'));
+      await pumpEventQueue();
+      await Future.delayed(const Duration(milliseconds: 50));
+      expect(await readJournal(), isEmpty);
+    });
+
+    test('reconcile re-enqueues due entries', () async {
+      final asset = LocalAssetStub.image1;
+      await seedJournal(asset.id, attempts: 1, nextRetryAt: DateTime.now().subtract(const Duration(minutes: 1)));
+      mockTaskBuild(asset);
+      when(() => mockBackupRepository.getCandidates(any())).thenAnswer((_) async => [asset]);
+      when(() => mockUploadRepository.enqueueBackgroundAll(any())).thenAnswer((_) async => [true]);
+
+      await sut.reconcileRetryJournal('user-1');
+
+      final captured =
+          verify(() => mockUploadRepository.enqueueBackgroundAll(captureAny())).captured.single as List<UploadTask>;
+      expect(captured, hasLength(1));
+      expect(captured.single.taskId, asset.id);
+    });
+
+    test('reconcile clears entries for assets that already uploaded', () async {
+      final asset = LocalAssetStub.image1;
+      await seedJournal(asset.id, attempts: 1, nextRetryAt: DateTime.now().subtract(const Duration(minutes: 1)));
+      when(() => mockBackupRepository.getCandidates(any())).thenAnswer((_) async => []);
+      when(() => mockLocalAssetRepository.getById(asset.id)).thenAnswer((_) async => asset);
+      when(() => mockUploadRepository.enqueueBackgroundAll(any())).thenAnswer((_) async => [true]);
+
+      await sut.reconcileRetryJournal('user-1');
+
+      verifyNever(() => mockUploadRepository.enqueueBackgroundAll(any()));
+      expect(await readJournal(), isEmpty);
+    });
+
+    test('reconcileBeforeForeground resets without deleting database records', () async {
+      final task = UploadTask(url: 'https://example.com', filename: 'photo.jpg', taskId: 'image1');
+      when(() => mockUploadRepository.getActiveTasks(any())).thenAnswer((_) async => [task]);
+      when(() => mockUploadRepository.reset(any())).thenAnswer((_) async => 0);
+
+      await sut.reconcileBeforeForeground();
+
+      verify(() => mockUploadRepository.reset(kBackupGroup)).called(1);
+      verify(() => mockUploadRepository.reset(kBackupLivePhotoGroup)).called(1);
+      verifyNever(() => mockUploadRepository.deleteDatabaseRecords(any()));
+      final journal = await readJournal();
+      expect(journal['image1'], isNotNull);
+      expect(journal['image1']['attempts'], 0);
+    });
+  });
+
   group('cancel', () {
     test('also cancels the live photo still group', () async {
       when(() => mockStorageRepository.clearCache()).thenAnswer((_) async {});
